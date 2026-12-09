@@ -20,7 +20,7 @@ export const getSuggestions = async (cmd: string, cwd: string, shell: Shell, sig
       return;
     }
     if (rootToken != null && !rootToken.complete) {
-      return runCommand(rootToken);
+      return runCommand(rootToken, cwd, shell, signal);
     }
 
     activeCmd = aliasExpand(activeCmd);
@@ -264,9 +264,26 @@ const runSubcommand = async (
   return runSubcommand(tokens.slice(1), allTokens, subcommand, cwd, shell, persistentOptions, acceptedTokens.concat(activeToken), undefined, undefined, signal);
 };
 
-const runCommand = async (token: CommandToken): Promise<SuggestionBlob | undefined> => {
+// zsh `auto_cd` turns a bare directory name at the command position into `cd <dir>`,
+// so the first word also completes folders, through the same path handling `cd` uses.
+const autoCdArg: Fig.Arg = { name: "directory", template: "folders" };
+const autoCdSubcommand: Fig.Subcommand = { name: "", args: autoCdArg };
+
+const getAutoCdSuggestions = async (token: CommandToken, cwd: string, shell: Shell, signal?: AbortSignal): Promise<Suggestion[]> => {
+  if (shell !== Shell.Zsh) return [];
+  const { cwd: resolvedCwd, pathy, complete } = await resolveCwd(token, cwd, shell, signal);
+  if (pathy) {
+    token.isPath = true;
+    token.isPathComplete = complete;
+  }
+  const result = await getArgDrivenRecommendation([autoCdArg], autoCdSubcommand, [], token, [], [token], false, resolvedCwd, shell, signal);
+  return result?.suggestions ?? [];
+};
+
+const runCommand = async (token: CommandToken, cwd: string, shell: Shell, signal?: AbortSignal): Promise<SuggestionBlob | undefined> => {
   const specs = prefixMatches(getSpecNames(), token.token);
   const aliases = prefixMatches(getAliasNames(), token.token);
+  const folders = await getAutoCdSuggestions(token, cwd, shell, signal);
   return {
     suggestions: [
       ...aliases.map(
@@ -289,6 +306,7 @@ const runCommand = async (token: CommandToken): Promise<SuggestionBlob | undefin
             priority: 40,
           }) as Suggestion,
       ),
+      ...folders,
     ],
     activeToken: token,
   };

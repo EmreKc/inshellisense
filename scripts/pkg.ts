@@ -252,6 +252,9 @@ const generateSeaBlob = (): void => {
 
 const copyNodeExecutable = async (): Promise<void> => {
   const nodeBinary = await downloadNodeBinary();
+  // Copying over an existing signed binary reuses its inode, and macOS then SIGKILLs the new one
+  // against the stale code-signature cache: remove it first so the copy gets a fresh inode.
+  fs.rmSync(BINARY_PATH, { force: true });
   fs.copyFileSync(nodeBinary, BINARY_PATH);
   console.log(`Copied Node executable: ${BINARY_PATH}`);
 };

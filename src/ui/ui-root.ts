@@ -51,6 +51,8 @@ export const render = async (program: Command, shell: Shell, underTest: boolean,
     (error) => log.debug({ msg: "suggestion update failed", error: error instanceof Error ? error.message : error }),
   );
 
+  suggestions.onLoadingChange(() => renderer.renderSuggestionUpdate(backspaceEchoPending));
+
   term.onBufferChange(async (bufferType) => {
     await renderer.handleBufferChange(bufferType);
     backspaceEchoPending = false;

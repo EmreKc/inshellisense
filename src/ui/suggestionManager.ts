@@ -28,6 +28,12 @@ export const getMaxLines = (columns = Infinity) => {
   return (isStacked(columns) ? borderWidth * 2 + getMaxSuggestions() + descriptionHeight : borderWidth + Math.max(getMaxSuggestions(), descriptionHeight)) + 1;
 };
 
+// A slow generator (e.g. a network call) leaves the box frozen until it returns, so a spinner
+// row replaces the box once loading takes longer than this. Fast loads never show it.
+const loadingDelayMs = 150;
+const loadingFrameMs = 100;
+const loadingFrames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+
 export type KeyPressEvent = [string | null | undefined, KeyPress];
 
 type KeyPress = {
@@ -47,6 +53,11 @@ export class SuggestionManager {
   #abortController?: AbortController;
   #runtime?: Promise<SuggestionRuntime>;
   #requestVersion = 0;
+  #loadingVisible = false;
+  #loadingFrame = 0;
+  #loadingDelay?: NodeJS.Timeout;
+  #loadingTicker?: NodeJS.Timeout;
+  #onLoadingChange?: () => void;
 
   constructor(terminal: ISTerm, shell: Shell, runtime?: Promise<SuggestionRuntime>) {
     this.#term = terminal;
@@ -66,6 +77,38 @@ export class SuggestionManager {
     return this.#runtime!;
   }
 
+  /** Called whenever the loading row appears, animates or must be cleared outside of exec(). */
+  onLoadingChange(listener: () => void): void {
+    this.#onLoadingChange = listener;
+  }
+
+  // A newer request keeps a pending or visible loading state, so typing during a slow load does
+  // not flash the stale suggestions between spinner frames.
+  private _beginLoading(): void {
+    if (this.#loadingVisible || this.#loadingDelay != null) return;
+    this.#loadingDelay = setTimeout(() => {
+      this.#loadingDelay = undefined;
+      this.#loadingVisible = true;
+      this.#loadingFrame = 0;
+      this.#loadingTicker = setInterval(() => {
+        this.#loadingFrame = (this.#loadingFrame + 1) % loadingFrames.length;
+        this.#onLoadingChange?.();
+      }, loadingFrameMs);
+      this.#onLoadingChange?.();
+    }, loadingDelayMs);
+  }
+
+  /** Returns true when a visible loading row was removed and the box needs a redraw. */
+  private _stopLoading(): boolean {
+    clearTimeout(this.#loadingDelay);
+    clearInterval(this.#loadingTicker);
+    this.#loadingDelay = undefined;
+    this.#loadingTicker = undefined;
+    const wasVisible = this.#loadingVisible;
+    this.#loadingVisible = false;
+    return wasVisible;
+  }
+
   invalidate(): void {
     this.#requestVersion += 1;
     this.#abortController?.abort();
@@ -74,6 +117,7 @@ export class SuggestionManager {
   async suspend(): Promise<void> {
     const commandCleared = this.#commandKey.length !== 0 || this.#abortController != null;
     this.invalidate();
+    this._stopLoading();
     this.#commandKey = "";
     this.#suggestBlob = undefined;
     this.#activeSuggestionIdx = 0;
@@ -93,7 +137,7 @@ export class SuggestionManager {
     const commandText = commandState.commandText;
     const commandKey = commandText ? `${this.#term.cwd}\u0000${getCommandCacheKey(commandText, this.#shell)}` : "";
     if (commandKey.length !== 0 && commandKey === this.#commandKey && !this.#hideSuggestions && !commandState.hasOutput) {
-      return false;
+      return this._stopLoading();
     }
     // Aborting is cooperative; the version check also rejects generators that ignore cancellation.
     const ownVersion = ++this.#requestVersion;
@@ -107,13 +151,15 @@ export class SuggestionManager {
       }
     }
     if (!commandText || this.#hideSuggestions || commandState.hasOutput) {
-      const changed = this.#suggestBlob != null || this.#activeSuggestionIdx !== 0;
+      const changed = this._stopLoading() || this.#suggestBlob != null || this.#activeSuggestionIdx !== 0;
       this.#suggestBlob = undefined;
       this.#activeSuggestionIdx = 0;
       return changed;
     }
     const abortController = new AbortController();
     this.#abortController = abortController;
+    this._beginLoading();
+    let loaded = false;
     try {
       const { getSuggestions } = await this._getRuntime();
       abortController.signal.throwIfAborted();
@@ -121,9 +167,14 @@ export class SuggestionManager {
       if (abortController.signal.aborted || ownVersion !== this.#requestVersion) {
         return false;
       }
+      // Suggestions dismissed while loading stay dismissed.
+      if (this.#hideSuggestions) {
+        return this._stopLoading();
+      }
       this.#commandKey = commandKey;
       this.#suggestBlob = suggestionBlob;
       this.#activeSuggestionIdx = 0;
+      loaded = true;
       return true;
     } catch (e) {
       if (e instanceof Error && e.name === "AbortError") {
@@ -134,6 +185,10 @@ export class SuggestionManager {
     } finally {
       if (this.#abortController === abortController) {
         this.#abortController = undefined;
+      }
+      // Only the latest request owns the loading state; a successful load redraws via exec().
+      if (ownVersion === this.#requestVersion && this._stopLoading() && !loaded) {
+        this.#onLoadingChange?.();
       }
     }
   }
@@ -210,8 +265,21 @@ export class SuggestionManager {
     return await this._loadSuggestions();
   }
 
+  private _renderLoading(cursorX: number): ISTermPatch[] {
+    const width = Math.min(suggestionWidth, this.#term.cols);
+    const { padding } = this._calculatePadding(width, 0, cursorX);
+    const row = truncateText(`${loadingFrames[this.#loadingFrame]} Loading…`, width - borderWidth);
+    return renderBox([row], width).map((data) => ({ startX: padding, length: width, data }));
+  }
+
   render(direction: "above" | "below", cursorX: number, availableLines = getMaxLines(this.#term.cols)): ISTermPatch[] {
-    if (!this.#suggestBlob || this.#term.cols < minBoxSize || availableLines < minBoxSize) {
+    if (this.#term.cols < minBoxSize || availableLines < minBoxSize) {
+      return [];
+    }
+    if (this.#loadingVisible) {
+      return this._renderLoading(cursorX);
+    }
+    if (!this.#suggestBlob) {
       return [];
     }
     const { suggestions, argumentDescription } = this.#suggestBlob;
@@ -247,7 +315,7 @@ export class SuggestionManager {
       this.#hideSuggestions = name == "up" || name == "down";
     }
 
-    if (!allowBindings || !this.#suggestBlob) {
+    if (!allowBindings || (!this.#suggestBlob && !this.#loadingVisible)) {
       return false;
     }
     const {
@@ -257,7 +325,18 @@ export class SuggestionManager {
       previousSuggestion: { key: prevKey, shift: prevShift, control: prevCtrl },
     } = getConfig().bindings;
 
-    if (name == dismissKey && shift == !!dismissShift && ctrl == !!dismissCtrl) {
+    const isDismiss = name == dismissKey && shift == !!dismissShift && ctrl == !!dismissCtrl;
+    const isNavigation =
+      (name == acceptKey && shift == !!acceptShift && ctrl == !!acceptCtrl) ||
+      (name == nextKey && shift == !!nextShift && ctrl == !!nextCtrl) ||
+      (name == prevKey && shift == !!prevShift && ctrl == !!prevCtrl);
+    // While loading, the stale suggestions are hidden behind the spinner: never accept one of them.
+    if (this.#loadingVisible && !isDismiss) {
+      return isNavigation;
+    }
+
+    if (isDismiss) {
+      this._stopLoading();
       this.#suggestBlob = undefined;
       this.#hideSuggestions = true;
     } else if (name == prevKey && shift == !!prevShift && ctrl == !!prevCtrl) {
